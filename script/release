@@ -1,0 +1,110 @@
+#!/usr/bin/env bun
+
+import { readFileSync, writeFileSync } from "node:fs"
+import { resolve } from "node:path"
+import { releaseVersions, validVersion } from "../.github/release/versions"
+
+process.chdir(resolve(import.meta.dir, ".."))
+
+const usage = "Usage: script/release <version> [--no-push | --dry-run]"
+const [version, flag, ...extra] = process.argv.slice(2)
+const changelog = ".github/release/CHANGELOG.md"
+const cargo = "src-tauri/Cargo.toml"
+const lock = "src-tauri/Cargo.lock"
+const config = "src-tauri/tauri.conf.json"
+const tag = `v${version}`
+
+function fail(message) {
+  console.error(message)
+  process.exit(1)
+}
+
+function run(...cmd) {
+  const result = Bun.spawnSync(cmd, { stderr: "inherit" })
+  if (!result.success) fail(`Failed to run ${cmd.join(" ")}`)
+  return result.stdout.toString().trim()
+}
+
+if (version === "--help") {
+  console.log(usage)
+  process.exit(0)
+}
+if (!validVersion(version) || extra.length || ![undefined, "--no-push", "--dry-run"].includes(flag)) {
+  fail(usage)
+}
+
+const read = (path) => readFileSync(path, "utf8")
+const current = JSON.parse(read("package.json")).version
+if (JSON.parse(read(config)).version !== current || Bun.TOML.parse(read(cargo)).package.version !== current) {
+  fail("The Bun, Tauri and Cargo versions must match before releasing.")
+}
+if (Bun.semver.order(version, current) < 0) fail(`Version ${version} is older than ${current}.`)
+
+const tags = new Set(run("git", "tag", "--list", "v*").split("\n").filter(Boolean))
+if (flag !== "--dry-run") {
+  if (run("git", "branch", "--show-current") !== "main") fail("Run the release from main.")
+  if (run("git", "status", "--porcelain")) fail("Commit or stash your changes before releasing.")
+  const remote = run("git", "ls-remote", "--refs", "origin", "refs/heads/main", "refs/tags/v*")
+  const refs = new Map(remote.split("\n").map((line) => line.split("\t").reverse()))
+  if (refs.get("refs/heads/main") !== run("git", "rev-parse", "HEAD")) {
+    fail("Sync main with origin/main before releasing.")
+  }
+  for (const ref of refs.keys()) {
+    if (ref.startsWith("refs/tags/")) tags.add(ref.slice("refs/tags/".length))
+  }
+}
+if (tags.has(tag)) fail(`Tag ${tag} already exists.`)
+const latest = releaseVersions(tags).at(-1)
+if (latest && Bun.semver.order(version, latest) <= 0) fail(`Choose a version newer than ${latest}.`)
+if (latest && version === current) fail(`Choose a version newer than ${current}.`)
+
+let updatedNotes
+if (latest) {
+  const sections = read(changelog).split(/(?=^## )/m)
+  const pending = sections.findIndex((s) => s.startsWith("## Unreleased\n"))
+  if (pending < 0) fail(`Missing ## Unreleased in ${changelog}.`)
+  if (sections.some((s) => s.startsWith("## ") && s.split(/\s+/, 2)[1] === version)) {
+    fail(`${changelog} already contains ${version}.`)
+  }
+  const changes = sections[pending].split("\n").slice(1).join("\n").trim()
+  if (!changes) fail(`Add release notes under ## Unreleased in ${changelog}.`)
+  const date = new Date().toISOString().slice(0, 10)
+  sections[pending] = `## Unreleased\n\n## ${version} - ${date}\n\n${changes}\n\n`
+  updatedNotes = sections.join("").trimEnd() + "\n"
+  console.log(`Specter ${version} - ${date}\n\n${changes}\n`)
+} else {
+  console.log(`Specter ${version} (first release)`)
+}
+if (flag === "--dry-run") process.exit(0)
+
+if (version !== current) {
+  const manifest = read(cargo)
+  const lockfile = read(lock)
+  try {
+    writeFileSync(cargo, manifest.replace(/^version = ".*"$/m, `version = "${version}"`))
+    const args = ["cargo", "update", "--quiet", "--offline", "--workspace", "--manifest-path", cargo]
+    if (!Bun.spawnSync(args, { stderr: "inherit" }).success) throw new Error("Cargo update failed.")
+  } catch (error) {
+    writeFileSync(cargo, manifest)
+    writeFileSync(lock, lockfile)
+    fail(error.message)
+  }
+  for (const path of ["package.json", config]) {
+    writeFileSync(path, read(path).replace(/"version":\s*"[^"]*"/, `"version": "${version}"`))
+  }
+  const files = ["package.json", config, cargo, lock]
+  if (updatedNotes) {
+    writeFileSync(changelog, updatedNotes)
+    files.push(changelog)
+  }
+  run("git", "commit", "--quiet", "-m", `Release ${tag}`, "--", ...files)
+}
+run("git", "tag", tag)
+console.log(`Tagged ${run("git", "rev-parse", "--short", "HEAD")} as ${tag}.`)
+const push = ["git", "push", "--atomic", "origin", "main", `refs/tags/${tag}`]
+if (flag === "--no-push") {
+  console.log(`To publish, run ${push.join(" ")}`)
+} else {
+  run(...push)
+  console.log("Watch the release at https://github.com/farshed/specter/actions/workflows/release.yml")
+}

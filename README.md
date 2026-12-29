@@ -35,6 +35,8 @@ bun run dev
 
 Use `bun test` and `cargo test --manifest-path src-tauri/Cargo.toml` for unit tests. Run `bun run build` to produce a release bundle.
 
+See [Releasing Specter](.github/release/RELEASING.md) for manual builds, version tags and optional macOS signing.
+
 The local toolbar in `ui/` uses plain HTML, CSS and JavaScript. It fills the window for the start page and dialogs. Each website runs in a separate native webview. Rust manages tab order, focus, window layout and keyboard shortcuts in `src-tauri/src/main.rs`. The `tabs-changed` event keeps the toolbar in sync.
 
 ## Artwork

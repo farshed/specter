@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      macos_aarch64:
+        description: macOS (Apple Silicon)
+        type: boolean
+        default: true
+      macos_x86_64:
+        description: macOS (Intel)
+        type: boolean
+        default: true
+      linux_x86_64:
+        description: Linux (x64)
+        type: boolean
+        default: true
+      linux_aarch64:
+        description: Linux (ARM64)
+        type: boolean
+        default: true
+      windows_x86_64:
+        description: Windows (x64)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  BUN_VERSION: '1.5.0'
+  RELEASE_REPO: ${{ vars.SPECTER_RELEASE_REPO || github.repository }}
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    outputs:
+      builds: ${{ steps.prepare.outputs.builds }}
+    steps:
+      - name: Check release destination
+        if: github.event_name == 'push'
+        env:
+          HAS_TOKEN: ${{ secrets.SPECTER_RELEASE_TOKEN != '' }}
+        run: |
+          if [[ "$RELEASE_REPO" != "$GITHUB_REPOSITORY" && "$HAS_TOKEN" != true ]]; then
+            echo "::error::Set SPECTER_RELEASE_TOKEN to publish to the separate release repository."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Select builds and validate release notes
+        id: prepare
+        env:
+          BUILD_INPUTS: ${{ toJSON(inputs) }}
+        run: bun .github/release/prepare.ts
+      - name: Save release notes
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: specter-release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  bundle:
+    name: Build ${{ matrix.os }} (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.builds) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential pkg-config file patchelf libfuse2t64 \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
+      - name: Install build dependencies
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          bun install --frozen-lockfile
+      - name: Run tests
+        if: runner.os != 'macOS' || matrix.arch == 'aarch64' || (github.event_name == 'workflow_dispatch' && !inputs.macos_aarch64)
+        run: |
+          bun test ./tests
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build Specter
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export CARGO_PROFILE_RELEASE_STRIP=none
+            export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+            export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
+          fi
+          bun run tauri build --ci --bundles "${{ matrix.bundles }}" --no-sign --target "$TARGET" -- --locked
+      - name: Package and sign disk image
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
+          APPLE_NOTARIZATION_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY }}
+          APPLE_NOTARIZATION_KEY_ID: ${{ secrets.APPLE_NOTARIZATION_KEY_ID }}
+          APPLE_NOTARIZATION_ISSUER_ID: ${{ secrets.APPLE_NOTARIZATION_ISSUER_ID }}
+          APPLE_NOTARIZATION_TEAM: ${{ secrets.APPLE_NOTARIZATION_TEAM }}
+        run: bash .github/release/bundle-mac.sh "$ARCH"
+      - name: Collect Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          bundle="src-tauri/target/$TARGET/release/bundle"
+          mkdir -p artifacts
+          cp "$bundle"/deb/*.deb "artifacts/Specter-linux-$ARCH.deb"
+          cp "$bundle"/appimage/*.AppImage "artifacts/Specter-linux-$ARCH.AppImage"
+      - name: Collect Windows installer
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p artifacts
+          cp "src-tauri/target/$TARGET/release/bundle/nsis/"*-setup.exe "artifacts/Specter-windows-$ARCH-setup.exe"
+      - name: Upload release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: specter-release-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            artifacts/*
+            !artifacts/*.dSYM.zip
+          if-no-files-found: error
+          compression-level: 0
+      - name: Save debug symbols
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: specter-symbols-${{ matrix.arch }}
+          path: artifacts/Specter-${{ matrix.arch }}.dSYM.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: bundle
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: specter-release-*
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_REPO: ${{ env.RELEASE_REPO }}
+          GH_TOKEN: ${{ env.RELEASE_REPO == github.repository && github.token || secrets.SPECTER_RELEASE_TOKEN }}
+        run: |
+          files=(Specter-{aarch64,x86_64}.dmg Specter-linux-{x86_64,aarch64}.{deb,AppImage} Specter-windows-x86_64-setup.exe)
+          for file in "${files[@]}" release-notes.md; do
+            test -s "$file" || { echo "::error::Missing or empty $file"; exit 1; }
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          flags=()
+          if [[ "$GH_REPO" == "$GITHUB_REPOSITORY" ]]; then flags+=(--verify-tag); fi
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --title "Specter $GITHUB_REF_NAME" \
+            --notes-file release-notes.md "${flags[@]}" "${files[@]}" SHA256SUMS
