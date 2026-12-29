@@ -1,6 +1,8 @@
 // Prevents an extra console window on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod context_menu;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{
@@ -43,45 +45,6 @@ const POPUP_CLOSE_SENTINEL: &str = "__specter_close__";
 const POPUP_CLOSE_SHIM: &str = "(function(){var c=window.close.bind(window);\
 window.close=function(){try{document.title='__specter_close__';}catch(e){}\
 try{c();}catch(e){}};})();";
-
-/// Custom URL scheme the context-menu script uses to hand a download URL to the
-/// app (WebKit's native context-menu downloads never reach wry's handler).
-const DOWNLOAD_SCHEME: &str = "x-specter-dl";
-
-/// Injected into pages: a lightweight right-click menu for images and links
-/// (only — the native menu still appears elsewhere) that can open in a new tab,
-/// copy the address, and download. "Download" navigates to DOWNLOAD_SCHEME,
-/// which Rust intercepts and fetches; data:/blob: use a normal <a download>.
-const CONTEXT_MENU_JS: &str = r#"(function(){
-  if (window.top !== window.self) return;
-  function fileName(u){try{var p=new URL(u,location.href).pathname.split('/').filter(Boolean).pop();return decodeURIComponent(p||'')||'download';}catch(e){return 'download';}}
-  function download(url,name){
-    if(/^(data:|blob:)/i.test(url)){var a=document.createElement('a');a.href=url;a.download=name||'';document.body.appendChild(a);a.click();a.remove();return;}
-    var abs;try{abs=new URL(url,location.href).href;}catch(e){abs=url;}
-    location.href='x-specter-dl:?u='+encodeURIComponent(abs)+'&n='+encodeURIComponent(name||'')+'&r='+encodeURIComponent(location.href);
-  }
-  function copy(t){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).catch(function(){fb(t);});}else fb(t);}
-  function fb(t){var x=document.createElement('textarea');x.value=t;x.style.cssText='position:fixed;opacity:0';document.body.appendChild(x);x.select();try{document.execCommand('copy');}catch(e){}x.remove();}
-  var menu=null;
-  function close(){if(menu){menu.remove();menu=null;document.removeEventListener('mousedown',od,true);window.removeEventListener('scroll',close,true);window.removeEventListener('blur',close);document.removeEventListener('keydown',ok,true);}}
-  function od(e){if(menu&&!menu.contains(e.target))close();}
-  function ok(e){if(e.key==='Escape')close();}
-  function item(label,fn){var i=document.createElement('div');i.textContent=label;i.style.cssText='padding:7px 14px;font:13px -apple-system,system-ui,sans-serif;color:#e8eaed;cursor:default;white-space:nowrap;border-radius:5px';i.onmouseenter=function(){i.style.background='#3a6fd8';};i.onmouseleave=function(){i.style.background='';};i.addEventListener('mousedown',function(e){e.preventDefault();});i.addEventListener('click',function(e){e.preventDefault();close();fn();});menu.appendChild(i);}
-  document.addEventListener('contextmenu',function(e){
-    var img=e.target.closest&&e.target.closest('img');
-    var link=e.target.closest&&e.target.closest('a[href]');
-    if(!img&&!link)return;
-    e.preventDefault();close();
-    menu=document.createElement('div');
-    menu.style.cssText='position:fixed;z-index:2147483647;min-width:180px;padding:5px;background:#26282d;border:1px solid #3a3d44;border-radius:9px;box-shadow:0 8px 28px rgba(0,0,0,.5)';
-    if(img){var s=img.currentSrc||img.src;item('Open image in new tab',function(){window.open(s,'_blank');});item('Copy image address',function(){copy(s);});item('Download image',function(){download(s,fileName(s));});}
-    if(link){if(img){var d=document.createElement('div');d.style.cssText='height:1px;margin:4px 6px;background:#3a3d44';menu.appendChild(d);}var h=link.href;item('Open link in new tab',function(){window.open(h,'_blank');});item('Copy link address',function(){copy(h);});item('Download linked file',function(){download(h,fileName(h));});}
-    document.body.appendChild(menu);
-    var r=menu.getBoundingClientRect(),x=Math.min(e.clientX,innerWidth-r.width-6),y=Math.min(e.clientY,innerHeight-r.height-6);
-    menu.style.left=Math.max(6,x)+'px';menu.style.top=Math.max(6,y)+'px';
-    document.addEventListener('mousedown',od,true);window.addEventListener('scroll',close,true);window.addEventListener('blur',close);document.addEventListener('keydown',ok,true);
-  },true);
-})();"#;
 
 // Menu item ids for keyboard accelerators.
 const FOCUS_ADDRESS_ID: &str = "focus_address";
@@ -157,16 +120,11 @@ fn local_file_url(path: &std::path::Path) -> String {
     url.to_string()
 }
 
-/// The user's Downloads folder (falling back to home, then the temp dir).
-fn downloads_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        let downloads = PathBuf::from(&home).join("Downloads");
-        if downloads.is_dir() {
-            return downloads;
-        }
-        return PathBuf::from(home);
-    }
-    std::env::temp_dir()
+fn downloads_dir(app: &AppHandle) -> PathBuf {
+    app.path()
+        .download_dir()
+        .or_else(|_| app.path().home_dir().map(|dir| dir.join("Downloads")))
+        .unwrap_or_else(|_| std::env::temp_dir())
 }
 
 /// Avoid clobbering an existing file: `name.ext` -> `name (1).ext`, etc.
@@ -191,38 +149,6 @@ fn unique_path(path: PathBuf) -> PathBuf {
         }
     }
     path
-}
-
-/// Download `url` to ~/Downloads via curl, reporting start/finish to the
-/// toolbar. Used for context-menu downloads, which never reach the WKWebView
-/// download delegate. `referer` helps with hotlink-protected resources.
-fn start_download(app: &AppHandle, url: String, name: String, referer: String) {
-    let filename = if name.trim().is_empty() {
-        "download".to_string()
-    } else {
-        name
-    };
-    let path = unique_path(downloads_dir().join(filename));
-    let display = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".into());
-    let _ = app.emit_to("toolbar", "download-started", display);
-
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let mut cmd = std::process::Command::new("curl");
-        cmd.args(["-fL", "-sS", "--max-time", "600", "-A", USER_AGENT]);
-        if !referer.is_empty() {
-            cmd.arg("-e").arg(&referer);
-        }
-        let status = cmd.arg("-o").arg(&path).arg(&url).status();
-        let ok = matches!(status, Ok(s) if s.success());
-        if !ok {
-            let _ = std::fs::remove_file(&path);
-        }
-        let _ = app.emit_to("toolbar", "download-finished", ok);
-    });
 }
 
 fn normalize_url(input: &str, engine: &str) -> String {
@@ -452,30 +378,17 @@ fn open_tab(app: &AppHandle, url: String, activate: bool) -> Result<(), String> 
     let app_popup = app.clone();
     let app_dl = app.clone();
     let app_nav = app.clone();
+    let menu_tab = id.clone();
     let label = id.clone();
     let label_title = id.clone();
     let builder = WebviewBuilder::new(&id, WebviewUrl::External(parsed))
         .focused(false)
         .user_agent(USER_AGENT)
-        // Custom right-click menu for images/links (download / open / copy).
-        .initialization_script(CONTEXT_MENU_JS)
-        // Intercept the download scheme that the context-menu script navigates
-        // to, and fetch the file ourselves (cancelling the navigation).
+        .initialization_script(include_str!("context-menu.js"))
         .on_navigation(move |url| {
-            if url.scheme() == DOWNLOAD_SCHEME {
-                let (mut u, mut n, mut r) = (String::new(), String::new(), String::new());
-                for (k, v) in url.query_pairs() {
-                    match &*k {
-                        "u" => u = v.into_owned(),
-                        "n" => n = v.into_owned(),
-                        "r" => r = v.into_owned(),
-                        _ => {}
-                    }
-                }
-                if !u.is_empty() {
-                    start_download(&app_nav, u, n, r);
-                }
-                return false; // don't actually navigate
+            if url.scheme() == "specter-menu" {
+                context_menu::request(&app_nav, &menu_tab);
+                return false;
             }
             // A file:// navigation means a file was dropped onto the page (with
             // no picker to catch it) and WebKit is opening it. Open supported
@@ -514,7 +427,9 @@ fn open_tab(app: &AppHandle, url: String, activate: bool) -> Result<(), String> 
                                 .map(OsString::from)
                         })
                         .unwrap_or_else(|| OsString::from("download"));
-                    let path = unique_path(downloads_dir().join(name));
+                    let dir = downloads_dir(&app_dl);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = unique_path(dir.join(name));
                     let display = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -718,8 +633,7 @@ fn close_tab(app: &AppHandle, id: &str) -> Result<(), String> {
     };
 
     if became_empty {
-        // Never leave the browser with zero tabs; open a fresh blank one.
-        return open_blank_tab(app);
+        return win.close().map_err(|e| e.to_string());
     }
 
     relayout(&win);
@@ -780,7 +694,9 @@ fn go_back(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_downloads() -> Result<(), String> {
+fn open_downloads(app: AppHandle) -> Result<(), String> {
+    let dir = downloads_dir(&app);
+    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     let opener = if cfg!(target_os = "windows") {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -789,7 +705,7 @@ fn open_downloads() -> Result<(), String> {
         "xdg-open"
     };
     std::process::Command::new(opener)
-        .arg(downloads_dir())
+        .arg(dir)
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -996,7 +912,9 @@ fn main() {
         // keyboard focus).
         .on_menu_event(|app, event| {
             let id = event.id().0.as_str();
-            if id == FOCUS_ADDRESS_ID {
+            if let Some(key) = id.strip_prefix("context:") {
+                context_menu::select(app, key);
+            } else if id == FOCUS_ADDRESS_ID {
                 focus_address_bar(app);
             } else if id == "find_tab" {
                 let _ = app.emit_to("toolbar", "find-tab", ());
@@ -1170,6 +1088,7 @@ fn main() {
             app.set_menu(menu)?;
 
             app.manage(Mutex::new(TabState::default()));
+            app.manage(context_menu::State::default());
 
             let window =
                 tauri::window::WindowBuilder::from_config(app, &app.config().app.windows[0])?

@@ -21,6 +21,12 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["unstable", "macos-private-api"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+arboard = "3"
+data-url = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls"] }
+tempfile = "3"
 
 # Used to flip WKWebView.allowsMagnification (trackpad pinch zoom), which
 # neither Tauri nor wry expose.

@@ -392,6 +392,7 @@ await Promise.all([
   listen("tabs-changed", event => updateTabs(event.payload)),
   listen("focus-address", focusAddress),
   listen("find-tab", openFinder),
+  listen("context-notice", event => notify(event.payload)),
   listen("navigation-failed", event => {
     if (event.payload === active?.id) {
       notify("Couldn’t open this page. Check the address or your connection.");
