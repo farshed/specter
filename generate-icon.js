@@ -1,86 +1,86 @@
-// Generates a simple 512x512 RGBA PNG app icon with no dependencies.
-// A dark rounded square with a light "K" glyph drawn as a filled circle ring.
-const fs = require("fs");
-const zlib = require("zlib");
+import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { $ } from "bun";
 
-const SIZE = 512;
-const bg = [29, 31, 35, 255]; // #1d1f23
-const accent = [106, 163, 255, 255]; // #6aa3ff
+const icons = readFileSync("ui/icons.svg", "utf8");
+const ghost = icons.match(/<symbol id="ghost"[^>]*>\s*<path [^>]*\bd="([^"]+)"/)?.[1];
+if (!ghost) throw new Error("Missing Specter ghost in ui/icons.svg");
 
-function inRoundedRect(x, y, s, r) {
-  const dx = Math.min(x, s - 1 - x);
-  const dy = Math.min(y, s - 1 - y);
-  if (dx >= r || dy >= r) return true;
-  const cx = dx < r ? r : dx;
-  const cy = dy < r ? r : dy;
-  return (cx - dx) ** 2 + (cy - dy) ** 2 <= r * r;
+const defs = `
+  <defs>
+    <linearGradient id="night" x2=".3" y2="1">
+      <stop stop-color="#45416d"/>
+      <stop offset=".45" stop-color="#22213f"/>
+      <stop offset="1" stop-color="#111126"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".68" cy="1.15" r=".9">
+      <stop stop-color="#7961d7"/>
+      <stop offset=".52" stop-color="#554194" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#302763" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x2=".3" y2="1">
+      <stop stop-color="#dad4ff" stop-opacity=".65"/>
+      <stop offset=".5" stop-color="#8274b8" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#afa0ff" stop-opacity=".45"/>
+    </linearGradient>
+    <linearGradient id="pearl" x1=".25" x2=".6" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".45" stop-color="#e5deff"/>
+      <stop offset=".82" stop-color="#c1b1ff"/>
+      <stop offset="1" stop-color="#a08bfa"/>
+    </linearGradient>
+    <filter id="shadow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="3"/>
+    </filter>
+  </defs>`;
+
+const mark = `
+  <g transform="translate(62 64) rotate(-7) scale(1.19) translate(-28 -28)">
+    <path d="${ghost}" fill="#090722" opacity=".6" transform="translate(0 3)" filter="url(#shadow)"/>
+    <ellipse cx="27" cy="26" rx="17" ry="12" fill="#1a1735"/>
+    <path d="${ghost}" fill="#7966cf" fill-rule="evenodd" transform="translate(0 1.25)"/>
+    <path d="${ghost}" fill="url(#pearl)" fill-rule="evenodd" stroke="#fff" stroke-opacity=".48" stroke-width=".55"/>
+  </g>
+  <path d="M90 27 Q91 35 99 36 Q91 37 90 45 Q89 37 81 36 Q89 35 90 27Z" fill="#f4efff"/>`;
+
+const tile = 'x="12" y="12" width="104" height="104" rx="23.5"';
+const desktop = `
+  <rect ${tile} fill="#06051b" opacity=".32" transform="translate(0 2)" filter="url(#shadow)"/>
+  <rect ${tile} fill="url(#night)"/>
+  <rect ${tile} fill="url(#glow)" stroke="url(#rim)" stroke-width="1.1"/>
+  ${mark}`;
+const mobile = `
+  <rect width="128" height="128" fill="url(#night)"/>
+  <rect width="128" height="128" fill="url(#glow)"/>
+  <g transform="translate(64 64) scale(1.15) translate(-64 -64)">${mark}</g>`;
+
+const temp = mkdtempSync(join(tmpdir(), "specter-icons-"));
+function svg(name, body) {
+  const file = join(temp, name + ".svg");
+  writeFileSync(file, `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">${defs}${body}</svg>`);
+  return file;
 }
 
-const cx = SIZE / 2;
-const cy = SIZE / 2;
-const ringOuter = 150;
-const ringInner = 92;
+try {
+  const source = svg("desktop", desktop);
+  await $`bun run tauri icon ${source} --png 1024 --output ${temp}`;
+  copyFileSync(join(temp, "1024x1024.png"), "app-icon.png");
+  await $`bun run tauri icon app-icon.png`;
 
-const raw = Buffer.alloc(SIZE * (SIZE * 4 + 1));
-let p = 0;
-for (let y = 0; y < SIZE; y++) {
-  raw[p++] = 0; // filter type 0 (none) per scanline
-  for (let x = 0; x < SIZE; x++) {
-    let px = bg;
-    if (!inRoundedRect(x, y, SIZE, 96)) {
-      px = [0, 0, 0, 0]; // transparent outside the rounded square
-    } else {
-      const d = Math.hypot(x - cx, y - cy);
-      if (d <= ringOuter && d >= ringInner) px = accent;
-    }
-    raw[p++] = px[0];
-    raw[p++] = px[1];
-    raw[p++] = px[2];
-    raw[p++] = px[3];
+  const manifest = join(temp, "mobile.json");
+  svg("mobile", mobile);
+  svg("foreground", mark);
+  writeFileSync(manifest, JSON.stringify({
+    default: "mobile.svg",
+    android_fg: "foreground.svg",
+    android_fg_scale: 100,
+    bg_color: "#282344",
+  }));
+  await $`bun run tauri icon ${manifest} --output ${temp}`;
+  for (const platform of ["android", "ios"]) {
+    cpSync(join(temp, platform), join("src-tauri/icons", platform), { recursive: true });
   }
+} finally {
+  rmSync(temp, { recursive: true, force: true });
 }
-
-function chunk(type, data) {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const typeBuf = Buffer.from(type, "ascii");
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])) >>> 0, 0);
-  return Buffer.concat([len, typeBuf, data, crc]);
-}
-
-const crcTable = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-const ihdr = Buffer.alloc(13);
-ihdr.writeUInt32BE(SIZE, 0);
-ihdr.writeUInt32BE(SIZE, 4);
-ihdr[8] = 8; // bit depth
-ihdr[9] = 6; // color type RGBA
-ihdr[10] = 0;
-ihdr[11] = 0;
-ihdr[12] = 0;
-const idat = zlib.deflateSync(raw, { level: 9 });
-
-const png = Buffer.concat([
-  sig,
-  chunk("IHDR", ihdr),
-  chunk("IDAT", idat),
-  chunk("IEND", Buffer.alloc(0)),
-]);
-
-fs.writeFileSync("app-icon.png", png);
-console.log("wrote app-icon.png (" + png.length + " bytes)");

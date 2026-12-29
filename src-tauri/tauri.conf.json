@@ -9,7 +9,21 @@
 	"app": {
 		"withGlobalTauri": true,
 		"macOSPrivateApi": true,
-		"windows": [],
+		"windows": [
+			{
+				"label": "main",
+				"create": false,
+				"title": "Specter",
+				"width": 1200,
+				"height": 800,
+				"minWidth": 480,
+				"minHeight": 360,
+				"theme": "Dark",
+				"titleBarStyle": "Overlay",
+				"hiddenTitle": true,
+				"trafficLightPosition": { "x": 15, "y": 18 }
+			}
+		],
 		"security": {
 			"csp": null
 		}

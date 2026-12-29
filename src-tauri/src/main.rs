@@ -15,7 +15,7 @@ use tauri::{
 
 /// Target height of the toolbar (tab strip + nav row) in CSS pixels.
 const TOOLBAR_HEIGHT: f64 = 88.0;
-const HOME_URL: &str = "https://www.google.com";
+const HOME_URL: &str = "about:blank";
 
 /// The toolbar's height in PHYSICAL pixels, discovered by self-calibration
 /// (CSS px -> physical px is not a clean `dpr` multiple on scaled displays).
@@ -100,6 +100,8 @@ struct TabInfo {
     loaded: bool,
     /// True while a navigation is in flight (drives the tab's loading spinner).
     loading: bool,
+    navigation: Option<(bool, bool)>,
+    pending: bool,
 }
 
 /// All open tabs and which one is active. Managed as Tauri state.
@@ -108,6 +110,7 @@ struct TabState {
     tabs: Vec<TabInfo>,
     active: Option<String>,
     next: u32,
+    panel_open: bool,
 }
 
 /// Scheme for our internal "view a local file" protocol (file:// and top-level
@@ -147,8 +150,8 @@ fn viewable_mime(path: &std::path::Path) -> Option<&'static str> {
 
 /// Build a `specterfile://localhost/?p=<path>` URL that serves the given file.
 fn local_file_url(path: &std::path::Path) -> String {
-    let mut url = tauri::Url::parse(&format!("{LOCAL_FILE_SCHEME}://localhost/"))
-        .expect("valid base url");
+    let mut url =
+        tauri::Url::parse(&format!("{LOCAL_FILE_SCHEME}://localhost/")).expect("valid base url");
     url.query_pairs_mut()
         .append_pair("p", &path.to_string_lossy());
     url.to_string()
@@ -222,26 +225,41 @@ fn start_download(app: &AppHandle, url: String, name: String, referer: String) {
     });
 }
 
-/// Turn whatever the user typed in the address bar into a navigable URL.
-/// - Looks like a URL  -> use as-is (adding https:// if no scheme).
-/// - Looks like a host -> prepend https://.
-/// - Anything else      -> treat as a search query.
-fn normalize_url(input: &str) -> String {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return HOME_URL.to_string();
+fn normalize_url(input: &str, engine: &str) -> String {
+    let input = input.trim();
+    if input.is_empty() {
+        return HOME_URL.into();
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return trimmed.to_string();
+    let lower = input.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return input.into();
     }
-    let looks_like_host = trimmed.contains('.') && !trimmed.contains(' ');
-    if looks_like_host {
-        format!("https://{trimmed}")
-    } else {
-        // Minimal query encoding for a "basic" browser search.
-        let query = trimmed.replace('%', "%25").replace(' ', "+").replace('&', "%26");
-        format!("https://www.google.com/search?q={query}")
+    if !input.chars().any(char::is_whitespace) && !input.contains("://") {
+        if let Ok(mut url) = tauri::Url::parse(&format!("https://{input}")) {
+            let host = url.host_str().unwrap_or_default();
+            if host == "localhost"
+                || host.ends_with(".localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+                || host == "[::1]"
+            {
+                let _ = url.set_scheme("http");
+                return url.into();
+            }
+            if host.contains('.') || host.starts_with('[') {
+                return url.into();
+            }
+        }
     }
+    let base = match engine {
+        "duckduckgo" => "https://duckduckgo.com/",
+        "brave" => "https://search.brave.com/search",
+        _ => "https://www.google.com/search",
+    };
+    tauri::Url::parse_with_params(base, &[("q", input)])
+        .unwrap()
+        .into()
 }
 
 // ---------------------------------------------------------------------------
@@ -257,35 +275,58 @@ fn current_toolbar_h(win: &Window) -> u32 {
     }
 }
 
-/// Pin the toolbar across the top, give the active tab the rest of the window,
-/// and park inactive tabs off-screen (they keep running in the background).
-/// All sizes are physical pixels.
 fn relayout(win: &Window) {
-    let inner = match win.inner_size() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
+    let Ok(inner) = win.inner_size() else { return };
     let toolbar_h = current_toolbar_h(win);
-
-    if let Some(toolbar) = win.get_webview("toolbar") {
-        let _ = toolbar.set_position(PhysicalPosition::new(0, 0));
-        let _ = toolbar.set_size(PhysicalSize::new(inner.width, toolbar_h));
-    }
-
     let content_h = inner.height.saturating_sub(toolbar_h).max(1);
     let state = win.state::<Mutex<TabState>>();
     let st = state.lock().unwrap();
-    for tab in &st.tabs {
-        if let Some(wv) = win.get_webview(&tab.id) {
-            if st.active.as_deref() == Some(tab.id.as_str()) {
-                let _ = wv.set_position(PhysicalPosition::new(0, toolbar_h as i32));
-                let _ = wv.set_size(PhysicalSize::new(inner.width, content_h));
+    let visible = st
+        .tabs
+        .iter()
+        .find(|t| !st.panel_open && !t.url.is_empty() && st.active.as_ref() == Some(&t.id))
+        .map(|t| t.id.clone());
+    let ids: Vec<_> = st.tabs.iter().map(|t| t.id.clone()).collect();
+    drop(st);
+
+    if let Some(toolbar) = win.get_webview("toolbar") {
+        let height = if visible.is_some() {
+            toolbar_h
+        } else {
+            inner.height
+        };
+        let _ = toolbar.set_bounds(tauri::Rect {
+            position: PhysicalPosition::new(0, 0).into(),
+            size: PhysicalSize::new(inner.width, height).into(),
+        });
+    }
+    for id in ids {
+        if let Some(wv) = win.get_webview(&id) {
+            let x = if visible.as_ref() == Some(&id) {
+                0
             } else {
-                // Park just past the right edge of the window -> clipped, hidden.
-                let _ = wv.set_position(PhysicalPosition::new(inner.width as i32, toolbar_h as i32));
-                let _ = wv.set_size(PhysicalSize::new(inner.width.max(1), content_h));
-            }
+                inner.width as i32
+            };
+            let _ = wv.set_bounds(tauri::Rect {
+                position: PhysicalPosition::new(x, toolbar_h as i32).into(),
+                size: PhysicalSize::new(inner.width.max(1), content_h).into(),
+            });
         }
+    }
+}
+
+fn focus_active(app: &AppHandle) {
+    let label = {
+        let state = app.state::<Mutex<TabState>>();
+        let st = state.lock().unwrap();
+        st.tabs
+            .iter()
+            .find(|t| st.active.as_ref() == Some(&t.id) && !t.url.is_empty() && !st.panel_open)
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| "toolbar".into())
+    };
+    if let Some(view) = app.get_webview(&label) {
+        let _ = view.set_focus();
     }
 }
 
@@ -306,27 +347,13 @@ fn emit_tabs(app: &AppHandle) {
                 "url": t.url,
                 "title": t.title,
                 "loading": t.loading,
+                "navigation": t.navigation,
                 "active": st.active.as_deref() == Some(t.id.as_str()),
             })
         })
         .collect();
     drop(st);
     let _ = app.emit_to("toolbar", "tabs-changed", list);
-}
-
-/// Update the address bar to reflect the active tab's URL.
-fn emit_active_url(app: &AppHandle) {
-    let state = app.state::<Mutex<TabState>>();
-    let st = state.lock().unwrap();
-    let url = st
-        .active
-        .as_ref()
-        .and_then(|active| st.tabs.iter().find(|t| &t.id == active))
-        .map(|t| t.url.clone());
-    drop(st);
-    if let Some(url) = url {
-        let _ = app.emit_to("toolbar", "url-changed", url);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -377,11 +404,8 @@ fn focus_address_bar(app: &AppHandle) {
     let _ = app.emit_to("toolbar", "focus-address", ());
 }
 
-/// Open a fresh blank tab in the foreground and focus the address bar.
 fn open_blank_tab(app: &AppHandle) -> Result<(), String> {
-    open_tab(app, "about:blank".to_string(), true)?;
-    focus_address_bar(app);
-    Ok(())
+    open_tab(app, HOME_URL.to_string(), true)
 }
 
 /// Create a new content webview and lay everything out. When `activate` is
@@ -394,11 +418,14 @@ fn open_tab(app: &AppHandle, url: String, activate: bool) -> Result<(), String> 
     } else {
         url
     };
-    let parsed: tauri::Url = target.parse().map_err(|_| format!("invalid url: {target}"))?;
+    let parsed: tauri::Url = target
+        .parse()
+        .map_err(|_| format!("invalid url: {target}"))?;
 
-    let id = {
+    let (id, previous) = {
         let state = app.state::<Mutex<TabState>>();
         let mut st = state.lock().unwrap();
+        let previous = st.active.clone();
         st.next += 1;
         let id = format!("tab-{}", st.next);
         st.tabs.push(TabInfo {
@@ -407,12 +434,14 @@ fn open_tab(app: &AppHandle, url: String, activate: bool) -> Result<(), String> 
             title: String::new(),
             loaded: false,
             // Real URLs start loading immediately; a blank tab does not.
-            loading: target != "about:blank",
+            loading: target != HOME_URL,
+            navigation: (target == HOME_URL).then_some((false, false)),
+            pending: false,
         });
         if activate {
             st.active = Some(id.clone());
         }
-        id
+        (id, previous)
     };
 
     let toolbar_h = current_toolbar_h(&win);
@@ -426,6 +455,7 @@ fn open_tab(app: &AppHandle, url: String, activate: bool) -> Result<(), String> 
     let label = id.clone();
     let label_title = id.clone();
     let builder = WebviewBuilder::new(&id, WebviewUrl::External(parsed))
+        .focused(false)
         .user_agent(USER_AGENT)
         // Custom right-click menu for images/links (download / open / copy).
         .initialization_script(CONTEXT_MENU_JS)
@@ -480,7 +510,7 @@ fn open_tab(app: &AppHandle, url: String, activate: bool) -> Result<(), String> 
                         .filter(|n| !n.is_empty())
                         .or_else(|| {
                             url.path_segments()
-                                .and_then(|segs| segs.filter(|p| !p.is_empty()).last())
+                                .and_then(|mut segs| segs.rfind(|p| !p.is_empty()))
                                 .map(OsString::from)
                         })
                         .unwrap_or_else(|| OsString::from("download"));
@@ -503,30 +533,33 @@ fn open_tab(app: &AppHandle, url: String, activate: bool) -> Result<(), String> 
         .on_page_load(move |_wv, payload| {
             // on_page_load fires for the MAIN frame only (not iframes), so this
             // never picks up embedded widgets like accounts.google.com.
-            let loaded = display_url(&payload.url().to_string());
+            let url = display_url(payload.url().as_str());
             let started = matches!(payload.event(), PageLoadEvent::Started);
-            {
+            let needs_layout = {
                 let state = app_h.state::<Mutex<TabState>>();
                 let mut st = state.lock().unwrap();
-                if let Some(t) = st.tabs.iter_mut().find(|t| t.id == label) {
-                    t.url = loaded.clone();
-                    t.loaded = true;
-                    t.loading = started;
-                    // A fresh navigation supersedes the old page's title.
-                    if started {
-                        t.title = String::new();
-                    }
+                let active = st.active.as_ref() == Some(&label);
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == label) else {
+                    return;
+                };
+                let changed = tab.url.is_empty() != url.is_empty();
+                tab.url = url;
+                tab.loaded = true;
+                tab.pending = false;
+                tab.loading = started && !tab.url.is_empty();
+                if started {
+                    tab.title.clear();
+                    tab.navigation = None;
+                }
+                active && changed
+            };
+            if needs_layout {
+                if let Some(win) = app_h.get_window("main") {
+                    relayout(&win);
+                    focus_active(&app_h);
                 }
             }
             emit_tabs(&app_h);
-            let is_active = {
-                let state = app_h.state::<Mutex<TabState>>();
-                let st = state.lock().unwrap();
-                st.active.as_deref() == Some(label.as_str())
-            };
-            if is_active {
-                let _ = app_h.emit_to("toolbar", "url-changed", loaded);
-            }
         })
         // Show the page's real title in its tab (fires on load and on SPA
         // document.title changes).
@@ -594,7 +627,7 @@ fn open_tab(app: &AppHandle, url: String, activate: bool) -> Result<(), String> 
 
     // Place foreground tabs in the content area; background tabs start parked
     // off-screen so they don't flash over the current tab (relayout confirms it).
-    let position = if activate {
+    let position = if activate && target != HOME_URL {
         PhysicalPosition::new(0, toolbar_h as i32)
     } else {
         PhysicalPosition::new(inner.width as i32, toolbar_h as i32)
@@ -605,7 +638,15 @@ fn open_tab(app: &AppHandle, url: String, activate: bool) -> Result<(), String> 
             position,
             PhysicalSize::new(inner.width, inner.height.saturating_sub(toolbar_h).max(1)),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            let state = app.state::<Mutex<TabState>>();
+            let mut st = state.lock().unwrap();
+            st.tabs.retain(|t| t.id != id);
+            if st.active.as_ref() == Some(&id) {
+                st.active = previous;
+            }
+            e.to_string()
+        })?;
 
     // Safari-style trackpad pinch zoom.
     #[cfg(target_os = "macos")]
@@ -616,7 +657,7 @@ fn open_tab(app: &AppHandle, url: String, activate: bool) -> Result<(), String> 
     relayout(&win);
     emit_tabs(app);
     if activate {
-        emit_active_url(app);
+        focus_active(app);
     }
     Ok(())
 }
@@ -644,11 +685,8 @@ fn switch_tab(app: &AppHandle, id: &str) -> Result<(), String> {
         st.active = Some(id.to_string());
     }
     relayout(&win);
-    if let Some(wv) = win.get_webview(id) {
-        let _ = wv.set_focus();
-    }
+    focus_active(app);
     emit_tabs(app);
-    emit_active_url(app);
     Ok(())
 }
 
@@ -664,9 +702,10 @@ fn close_tab(app: &AppHandle, id: &str) -> Result<(), String> {
         }
         let _ = wv.close();
     }
-    let became_empty = {
+    let (became_empty, was_active) = {
         let state = app.state::<Mutex<TabState>>();
         let mut st = state.lock().unwrap();
+        let was_active = st.active.as_deref() == Some(id);
         if let Some(i) = st.tabs.iter().position(|t| t.id == id) {
             st.tabs.remove(i);
             if st.active.as_deref() == Some(id) {
@@ -675,7 +714,7 @@ fn close_tab(app: &AppHandle, id: &str) -> Result<(), String> {
                 st.active = st.tabs.get(ni).map(|t| t.id.clone());
             }
         }
-        st.tabs.is_empty()
+        (st.tabs.is_empty(), was_active)
     };
 
     if became_empty {
@@ -684,14 +723,10 @@ fn close_tab(app: &AppHandle, id: &str) -> Result<(), String> {
     }
 
     relayout(&win);
-    let active = app.state::<Mutex<TabState>>().lock().unwrap().active.clone();
-    if let Some(a) = active {
-        if let Some(wv) = win.get_webview(&a) {
-            let _ = wv.set_focus();
-        }
+    if was_active {
+        focus_active(app);
     }
     emit_tabs(app);
-    emit_active_url(app);
     Ok(())
 }
 
@@ -712,10 +747,29 @@ fn active_webview(app: &AppHandle) -> Result<Webview, String> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-fn navigate(app: AppHandle, url: String) -> Result<(), String> {
-    let target = normalize_url(&url);
-    let parsed = target.parse().map_err(|_| format!("invalid url: {target}"))?;
-    active_webview(&app)?.navigate(parsed).map_err(|e| e.to_string())
+fn navigate(app: AppHandle, url: String, engine: Option<String>) -> Result<(), String> {
+    let target = normalize_url(&url, engine.as_deref().unwrap_or_default());
+    let parsed = target.parse().map_err(|_| "Invalid address".to_string())?;
+    let view = active_webview(&app)?;
+    view.navigate(parsed).map_err(|e| e.to_string())?;
+    let state = app.state::<Mutex<TabState>>();
+    let mut st = state.lock().unwrap();
+    if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == view.label()) {
+        tab.loading = true;
+        tab.pending = true;
+    }
+    drop(st);
+    emit_tabs(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_panel_open(app: AppHandle, open: bool) -> Result<(), String> {
+    let win = app.get_window("main").ok_or("no main window")?;
+    app.state::<Mutex<TabState>>().lock().unwrap().panel_open = open;
+    relayout(&win);
+    focus_active(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -725,10 +779,16 @@ fn go_back(app: AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Open the ~/Downloads folder in Finder.
 #[tauri::command]
 fn open_downloads() -> Result<(), String> {
-    std::process::Command::new("open")
+    let opener = if cfg!(target_os = "windows") {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
         .arg(downloads_dir())
         .spawn()
         .map(|_| ())
@@ -744,15 +804,47 @@ fn go_forward(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn reload(app: AppHandle) -> Result<(), String> {
-    active_webview(&app)?
-        .eval("window.location.reload()")
-        .map_err(|e| e.to_string())
+    active_webview(&app)?.reload().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn stop_loading(app: AppHandle) -> Result<(), String> {
+    let view = active_webview(&app)?;
+    #[cfg(target_os = "macos")]
+    stop_webkit(&view)?;
+    #[cfg(not(target_os = "macos"))]
+    view.eval("window.stop()").map_err(|e| e.to_string())?;
+    let state = app.state::<Mutex<TabState>>();
+    let mut st = state.lock().unwrap();
+    if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == view.label()) {
+        tab.loading = false;
+        tab.pending = false;
+    }
+    drop(st);
+    emit_tabs(&app);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn stop_webkit(view: &Webview) -> Result<(), String> {
+    use objc::runtime::Object;
+    use objc::{msg_send, sel, sel_impl};
+    view.with_webview(|platform| unsafe {
+        let wk = platform.inner() as *mut Object;
+        let _: () = msg_send![wk, stopLoading];
+    })
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn go_home(app: AppHandle) -> Result<(), String> {
-    let parsed = HOME_URL.parse().map_err(|_| "invalid home url".to_string())?;
-    active_webview(&app)?.navigate(parsed).map_err(|e| e.to_string())
+    let parsed = HOME_URL
+        .parse()
+        .map_err(|_| "invalid home url".to_string())?;
+    active_webview(&app)?
+        .navigate(parsed)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -769,6 +861,21 @@ fn select_tab(app: AppHandle, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn move_tab(app: AppHandle, id: String, index: usize) {
+    let state = app.state::<Mutex<TabState>>();
+    let mut st = state.lock().unwrap();
+    if index >= st.tabs.len() {
+        return;
+    }
+    if let Some(from) = st.tabs.iter().position(|t| t.id == id) {
+        let tab = st.tabs.remove(from);
+        st.tabs.insert(index, tab);
+        drop(st);
+        emit_tabs(&app);
+    }
+}
+
+#[tauri::command]
 fn remove_tab(app: AppHandle, id: String) -> Result<(), String> {
     close_tab(&app, &id)
 }
@@ -778,7 +885,6 @@ fn remove_tab(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command]
 fn request_tabs(app: AppHandle) {
     emit_tabs(&app);
-    emit_active_url(&app);
 }
 
 /// The toolbar reports its real rendered CSS height; we measure the actual
@@ -794,9 +900,51 @@ fn calibrate_toolbar(app: AppHandle, measured_css_height: f64) -> Result<(), Str
     let cur = toolbar.size().map_err(|e| e.to_string())?;
     let phys_per_css = cur.height as f64 / measured_css_height;
     let target = (TOOLBAR_HEIGHT * phys_per_css).round().max(1.0) as u32;
-    TOOLBAR_PHYS_H.store(target, Ordering::Relaxed);
-    relayout(&win);
+    if TOOLBAR_PHYS_H.swap(target, Ordering::Relaxed) != target {
+        relayout(&win);
+    }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn sync_navigation(view: &Webview, app: &AppHandle) {
+    use objc::runtime::{Object, BOOL, YES};
+    use objc::{msg_send, sel, sel_impl};
+    let app = app.clone();
+    let id = view.label().to_owned();
+    let _ = view.with_webview(move |platform| {
+        let wk = platform.inner() as *mut Object;
+        let (back, forward, loading): (BOOL, BOOL, BOOL) = unsafe {
+            (
+                msg_send![wk, canGoBack],
+                msg_send![wk, canGoForward],
+                msg_send![wk, isLoading],
+            )
+        };
+        let navigation = Some((back == YES, forward == YES));
+        let state = app.state::<Mutex<TabState>>();
+        let mut st = state.lock().unwrap();
+        let Some(tab) = st.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        let finished = tab.loading && loading != YES;
+        if tab.navigation != navigation || finished {
+            tab.navigation = navigation;
+            if finished {
+                tab.loading = false;
+            }
+            let failed = finished && tab.pending;
+            if failed {
+                tab.pending = false;
+            }
+            drop(st);
+            emit_tabs(&app);
+            if failed {
+                let _ = app.emit_to("toolbar", "navigation-failed", id);
+            }
+        }
+    });
 }
 
 fn main() {
@@ -833,9 +981,12 @@ fn main() {
             go_back,
             go_forward,
             reload,
+            stop_loading,
+            set_panel_open,
             go_home,
             new_tab,
             select_tab,
+            move_tab,
             remove_tab,
             request_tabs,
             open_downloads,
@@ -846,14 +997,37 @@ fn main() {
         .on_menu_event(|app, event| {
             let id = event.id().0.as_str();
             if id == FOCUS_ADDRESS_ID {
-                if let Some(toolbar) = app.get_webview("toolbar") {
-                    let _ = toolbar.set_focus();
+                focus_address_bar(app);
+            } else if id == "find_tab" {
+                let _ = app.emit_to("toolbar", "find-tab", ());
+            } else if id == "reload" {
+                let _ = reload(app.clone());
+            } else if id == "back" {
+                let _ = go_back(app.clone());
+            } else if id == "forward" {
+                let _ = go_forward(app.clone());
+            } else if id == "next_tab" || id == "previous_tab" {
+                let state = app.state::<Mutex<TabState>>();
+                let st = state.lock().unwrap();
+                if let Some(i) = st
+                    .tabs
+                    .iter()
+                    .position(|t| st.active.as_ref() == Some(&t.id))
+                {
+                    let count = st.tabs.len();
+                    let offset = if id == "next_tab" { 1 } else { count - 1 };
+                    drop(st);
+                    select_tab_by_index(app, (i + offset) % count);
                 }
-                let _ = app.emit_to("toolbar", "focus-address", ());
             } else if id == NEW_TAB_ID {
                 let _ = open_blank_tab(app);
             } else if id == CLOSE_TAB_ID {
-                let active = app.state::<Mutex<TabState>>().lock().unwrap().active.clone();
+                let active = app
+                    .state::<Mutex<TabState>>()
+                    .lock()
+                    .unwrap()
+                    .active
+                    .clone();
                 if let Some(a) = active {
                     let _ = close_tab(app, &a);
                 }
@@ -926,7 +1100,32 @@ fn main() {
                 &[
                     &new_tab_item,
                     &close_tab_item,
+                    &MenuItem::with_id(
+                        app,
+                        "find_tab",
+                        "Search Tabs",
+                        true,
+                        Some("CmdOrCtrl+Shift+A"),
+                    )?,
+                    &MenuItem::with_id(
+                        app,
+                        "previous_tab",
+                        "Previous Tab",
+                        true,
+                        Some("Ctrl+Shift+Tab"),
+                    )?,
+                    &MenuItem::with_id(app, "next_tab", "Next Tab", true, Some("Ctrl+Tab"))?,
+                    &PredefinedMenuItem::separator(app)?,
                     &focus_item,
+                    &MenuItem::with_id(app, "reload", "Reload", true, Some("CmdOrCtrl+R"))?,
+                    &MenuItem::with_id(app, "back", "Back", true, Some("CmdOrCtrl+BracketLeft"))?,
+                    &MenuItem::with_id(
+                        app,
+                        "forward",
+                        "Forward",
+                        true,
+                        Some("CmdOrCtrl+BracketRight"),
+                    )?,
                     &PredefinedMenuItem::separator(app)?,
                     &close_window_item,
                 ],
@@ -972,14 +1171,9 @@ fn main() {
 
             app.manage(Mutex::new(TabState::default()));
 
-            let width = 1200.0;
-            let height = 800.0;
-
-            let window = tauri::window::WindowBuilder::new(app, "main")
-                .title("Specter")
-                .inner_size(width, height)
-                .min_inner_size(480.0, 360.0)
-                .build()?;
+            let window =
+                tauri::window::WindowBuilder::from_config(app, &app.config().app.windows[0])?
+                    .build()?;
 
             // The whole point: stop other apps (and the OS) from capturing this
             // window in screenshots or screen recordings.
@@ -987,16 +1181,10 @@ fn main() {
             //   Windows -> WDA_EXCLUDEFROMCAPTURE
             window.set_content_protected(true)?;
 
-            // Toolbar webview (tab strip + nav row). Child-webview bounds are in
-            // PHYSICAL pixels; start with a scale_factor guess, then the toolbar
-            // self-calibrates via `calibrate_toolbar`.
-            let scale = window.scale_factor().unwrap_or(1.0);
-            let inner = window.inner_size()?;
-            let toolbar_h = (TOOLBAR_HEIGHT * scale).round() as u32;
             window.add_child(
                 WebviewBuilder::new("toolbar", WebviewUrl::App("index.html".into())),
                 PhysicalPosition::new(0, 0),
-                PhysicalSize::new(inner.width, toolbar_h),
+                window.inner_size()?,
             )?;
 
             // Open the first tab(s). URLs passed on the command line each open a
@@ -1009,7 +1197,7 @@ fn main() {
                 open_blank_tab(app.handle())?;
             } else {
                 for (i, arg) in cli_urls.iter().enumerate() {
-                    open_tab(app.handle(), normalize_url(arg), i == 0)?;
+                    open_tab(app.handle(), normalize_url(arg, "google"), i == 0)?;
                 }
             }
 
@@ -1026,56 +1214,96 @@ fn main() {
             // catches in-app (SPA) navigations via the History API, which update
             // the webview's URL without a page load.
             let poll = app.handle().clone();
-            std::thread::spawn(move || {
-                let mut last = String::new();
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    // Only the active tab, and only once it has committed a
-                    // navigation — reading url() before that panics inside wry.
-                    let active_loaded = {
-                        let state = poll.state::<Mutex<TabState>>();
-                        let st = state.lock().unwrap();
-                        st.active.as_ref().and_then(|a| {
-                            st.tabs
-                                .iter()
-                                .find(|t| &t.id == a && t.loaded)
-                                .map(|t| t.id.clone())
-                        })
-                    };
-                    let current = active_loaded
-                        .and_then(|id| poll.get_window("main").and_then(|w| w.get_webview(&id)))
-                        .and_then(|wv| wv.url().ok())
-                        .map(|u| display_url(&u.to_string()));
-
-                    let Some(url) = current else { continue };
-                    if url == last {
-                        continue;
-                    }
-                    last = url.clone();
-
-                    // Update the active tab's stored URL and notify the toolbar.
-                    let mut changed = false;
-                    {
-                        let state = poll.state::<Mutex<TabState>>();
-                        let mut st = state.lock().unwrap();
-                        if let Some(active) = st.active.clone() {
-                            if let Some(t) = st.tabs.iter_mut().find(|t| t.id == active) {
-                                if t.url != url {
-                                    t.url = url.clone();
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    if changed {
-                        emit_tabs(&poll);
-                        let _ = poll.emit_to("toolbar", "url-changed", url);
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let Ok(view) = active_webview(&poll) else {
+                    continue;
+                };
+                let id = view.label();
+                let state = poll.state::<Mutex<TabState>>();
+                let ready = state
+                    .lock()
+                    .unwrap()
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == id && t.loaded);
+                if !ready {
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                sync_navigation(&view, &poll);
+                let Ok(current) = view.url() else { continue };
+                let url = display_url(current.as_str());
+                let mut st = state.lock().unwrap();
+                if st.active.as_deref() != Some(id) {
+                    continue;
+                }
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == id) else {
+                    continue;
+                };
+                if tab.loading || tab.url == url {
+                    continue;
+                }
+                let relayout_needed = tab.url.is_empty() != url.is_empty();
+                tab.url = url;
+                drop(st);
+                if relayout_needed {
+                    if let Some(win) = poll.get_window("main") {
+                        relayout(&win);
                     }
                 }
+                emit_tabs(&poll);
             });
 
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_and_local_servers() {
+        assert_eq!(
+            normalize_url(" example.com/a ", "brave"),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            normalize_url("localhost:5173", "google"),
+            "http://localhost:5173/"
+        );
+        assert_eq!(
+            normalize_url("127.0.0.1:3000/a", ""),
+            "http://127.0.0.1:3000/a"
+        );
+        assert_eq!(normalize_url("https://localhost", ""), "https://localhost");
+        assert_eq!(normalize_url("  ", ""), HOME_URL);
+    }
+
+    #[test]
+    fn search_preserves_punctuation_and_unicode() {
+        for (engine, host) in [
+            ("google", "www.google.com"),
+            ("brave", "search.brave.com"),
+            ("duckduckgo", "duckduckgo.com"),
+        ] {
+            let text = "C++ vs C# & café 100%";
+            let url = tauri::Url::parse(&normalize_url(text, engine)).unwrap();
+            assert_eq!(url.host_str(), Some(host));
+            assert_eq!(
+                url.query_pairs().collect::<Vec<_>>(),
+                vec![("q".into(), text.into())]
+            );
+        }
+    }
+
+    #[test]
+    fn local_file_addresses_round_trip() {
+        let path = std::path::Path::new("/tmp/a b+#.txt");
+        assert_eq!(display_url(&local_file_url(path)), path.to_string_lossy());
+        assert!(display_url(HOME_URL).is_empty());
+    }
 }
